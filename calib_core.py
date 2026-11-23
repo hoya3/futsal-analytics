@@ -24,6 +24,15 @@ def out_path(name, match=None):
     return os.path.join(match_dir(match), name)
 
 
+def backup_name(path):
+    """덮어쓰기 전에 옮겨 둘 이름: <이름>.bak, 이미 있으면 .bak1, .bak2 ... (처음 백업 = 원래 결과는 지우지 않는다)."""
+    name, i = f"{path}.bak", 0
+    while os.path.exists(name):
+        i += 1
+        name = f"{path}.bak{i}"
+    return name
+
+
 def click_landmarks(spec=DEFAULT_SPEC, mirror=False):
     """7클릭 랜드마크. 앞의 5점은 카메라 쪽 절반(H_near), 뒤의 2점(먼 쪽 코너)은 H_far에만 쓴다.
 

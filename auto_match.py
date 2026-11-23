@@ -42,7 +42,7 @@ import cv2
 import numpy as np
 
 import calib_service as svc
-from calib_core import click_landmarks, front_facing, match_dir, to_world
+from calib_core import backup_name, click_landmarks, front_facing, match_dir, to_world
 from refine import project
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,6 +97,10 @@ def write_outputs(result, out_dir, n):
 SYNC_RATE = 16000  # 소리 표본 (Hz), futsal.sync와 같게
 SYNC_MIN_WINDOWS = 5  # 일치한 1분 구간이 이보다 적거나
 SYNC_MAX_STDERR = 0.05  # 표준오차가 이보다 크면 (초) 경고: futsal.sync main과 같은 기준
+# 파일 이름의 녹화 시각 차 주변을 찾는 폭 (초). 파일 이름 시각은 실제 시작 차와 크게 어긋난다
+# (10/8: 163 s vs 124.25 s, 11/3: 269 s vs 196.11 s). 그래서 +-5 s로는 진짜 값을 놓친다.
+SYNC_HINT_LAG_S = 90.0
+SYNC_NO_HINT_LAG_S = 30.0  # 시작을 맞춘 사본끼리 (시간 차가 0 근처)
 
 
 def ffmpeg_exe():
@@ -154,7 +158,7 @@ def measure_offset(video1, video2, log=print):
     hint = sync.start_hint(video1, video2)
     if all("_sync" in os.path.basename(v) for v in (video1, video2)):
         hint = None  # 이미 시작을 맞춘 사본끼리: 파일 이름의 녹화 시각 차는 잘라 낸 뒤라 맞지 않는다
-    lag = 5.0 if hint is not None else 30.0
+    lag = SYNC_HINT_LAG_S if hint is not None else SYNC_NO_HINT_LAG_S
     log(f"두 카메라 시간 차: 소리 비교 중 (대략 {hint or 0.0:+.0f} s 주변 +-{lag:.0f} s, 긴 영상은 몇 분)")
     a, b = read_audio(video1), read_audio(video2)
     if not len(a) or not len(b):
@@ -200,6 +204,50 @@ def sync_record(videos, offset, info):
     return {"offset_a_minus_b_s": round(offset, 4), **info,
             "cut": "virtual: 사본 파일은 만들지 않음. 보정은 원본 영상으로 했고 court_map.load가 이 표로 사본 시각으로 옮긴다",
             "videos": entries, "cameras": cameras, "made_by": "auto_match.py"}
+
+
+def _write_json(path, d):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, indent=1, ensure_ascii=False)
+
+
+def update_sync(sync_path, videos, offset=None, force=False, log=print):
+    """두 카메라 시간 차를 재서 sync.json에 쓴다. 돌려주는 값: "written" / "kept" / "unverified" / "failed".
+    - 이미 있으면 force 없이는 그대로 둔다 (11/3처럼 선수 위치로 다듬은 값을 지우지 않게). force면 sync.json.bak
+      (이미 있으면 .bak1 ...)으로 남긴다.
+    - 소리는 1분 구간마다 앞뒤 SYNC_HINT_LAG_S를 여유로 두고 맞추므로, 약 8분보다 짧은 영상은 구간이 모자라 약한 결과가 된다.
+    - 소리 결과가 약하면(일치한 1분 구간이 적거나 흩어짐) sync.json 대신 sync.unverified.json에 쓴다: court_map.load가
+      sync.json의 값으로 모든 시각을 옮기므로, 확인하지 않은 값이 조용히 쓰이면 안 된다.
+    - 재지 못하면(소리 없음, 겹치는 구간 없음 등) 알리고 넘어간다: 보정은 계속한다."""
+    if os.path.exists(sync_path) and not force:
+        log(f"sync.json이 이미 있어 그대로 둡니다 ({sync_path}, 다시 재려면 --force. 기존 파일은 sync.json.bak으로 남김)")
+        return "kept"
+    try:
+        if offset is not None:
+            info = {"method": "직접 지정 (auto_match.py --offset)"}
+        else:
+            offset, info = measure_offset(videos[1], videos[2], log=log)
+        record = sync_record(videos, offset, info)
+    except (RuntimeError, ValueError, subprocess.CalledProcessError, OSError) as e:
+        log(f"두 카메라 시간 차를 재지 못했습니다 ({e}). 나중에 --offset 초 로 다시 실행하거나 "
+            "python -m futsal.sync 결과를 trackview --offset에 넣으세요")
+        return "failed"
+    extra = (f", 1분 구간 {info['n_used']}/{info['n_windows']}개 일치, 표준오차 {info['stderr_s']:.3f} s"
+             if info.get("n_used") is not None and info.get("stderr_s") is not None else "")
+    if info.get("warning"):
+        aside = os.path.join(os.path.dirname(sync_path), "sync.unverified.json")
+        _write_json(aside, record)
+        log(f"두 카메라 시간 차: cam1 시각 = cam2 시각 {offset:+.3f} s{extra}. 믿기 어려워 sync.json에 쓰지 않았습니다 -> {aside}\n"
+            f"주의: {info['warning']}. 맞으면 --sync-only --force --offset {offset:.3f} 로 다시 실행하세요")
+        return "unverified"
+    if os.path.exists(sync_path):
+        shutil.copyfile(sync_path, backup_name(sync_path))  # .bak, 이미 있으면 .bak1 ...: 처음 값(다듬은 값)을 남긴다
+    _write_json(sync_path, record)
+    stale = os.path.join(os.path.dirname(sync_path), "sync.unverified.json")
+    if os.path.exists(stale):  # 확정한 값이 생겼으니 예전에 따로 둔 약한 결과는 지운다
+        os.remove(stale)
+    log(f"두 카메라 시간 차: cam1 시각 = cam2 시각 {offset:+.3f} s{extra} -> {sync_path}")
+    return "written"
 
 
 def frames_of(path):
@@ -286,29 +334,12 @@ def main(argv=None):
 
     # 1-2. 두 카메라 시간 차 -> sync.json (추적 전에: 실패해도 보정은 계속한다)
     sync_path = os.path.join(out_dir, "sync.json")
+    sync_status = None
     if len(cams) == 2 and not a.no_sync:
-        if os.path.exists(sync_path) and not (a.force or a.sync_only):
-            print(f"sync.json이 이미 있어 그대로 둡니다 ({sync_path}, 다시 재려면 --force)")
-        else:
-            videos = dict(cams)
-            try:
-                if a.offset is not None:
-                    offset, info = a.offset, {"method": "직접 지정 (auto_match.py --offset)"}
-                else:
-                    offset, info = measure_offset(videos[1], videos[2], log=lambda m: print(m, flush=True))
-                with open(sync_path, "w", encoding="utf-8", newline="\n") as f:
-                    json.dump(sync_record(videos, offset, info), f, indent=1, ensure_ascii=False)
-                extra = (f", 1분 구간 {info['n_used']}/{info['n_windows']}개 일치, 표준오차 {info['stderr_s']:.3f} s"
-                         if info.get("n_used") is not None and info.get("stderr_s") is not None else "")
-                print(f"두 카메라 시간 차: cam1 시각 = cam2 시각 {offset:+.3f} s{extra} -> {sync_path}", flush=True)
-                if info.get("warning"):
-                    print(f"주의: {info['warning']}", flush=True)
-            except (RuntimeError, subprocess.CalledProcessError, OSError) as e:
-                print(f"두 카메라 시간 차를 재지 못했습니다 ({e}). 나중에 --offset 초 로 다시 실행하거나 "
-                      "python -m futsal.sync 결과를 trackview --offset에 넣으세요", flush=True)
+        sync_status = update_sync(sync_path, dict(cams), a.offset, a.force, log=lambda m: print(m, flush=True))
 
     if a.sync_only:
-        return 0 if os.path.exists(sync_path) else 1
+        return 0 if sync_status == "written" else 1
 
     # 2. 승인
     approved = []

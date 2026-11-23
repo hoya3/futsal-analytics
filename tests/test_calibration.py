@@ -1529,3 +1529,284 @@ def test_gate_analysis_tunes_only_on_train_matches():
     assert ga.split_matches(["1008", "1103"], splits) == (["1103"], ["1008"])
     with pytest.raises(SystemExit):
         ga.split_matches(["1008"], splits)  # 검증 회차만 있으면 문턱을 고를 수 없다
+
+
+# ---- 코드 리뷰(2026-11-22) 수정: 시간 차, 결과 덮어쓰기, 가상 사본, 좌우 반전(mirror) 배치
+
+
+class _FakeSync:
+    """futsal.sync 대신: 파일 이름 시각 차(hint)와 소리로 맞춘 결과를 정해 두고, 탐색 폭을 기록한다."""
+
+    def __init__(self, hint, result):
+        self.hint, self.result, self.calls = hint, result, []
+
+    def start_hint(self, a, b):
+        return self.hint
+
+    def align_segments(self, a, b, rate, hint, lag):
+        self.calls.append((hint, lag))
+        return self.result
+
+
+def test_measure_offset_searches_wide_around_filename_hint(monkeypatch):
+    """파일 이름 시각은 실제 시작 차와 크게 어긋난다 (1008: 163 s vs 124.25 s, 1103: 269 s vs 196.11 s)."""
+    import auto_match
+
+    fake = _FakeSync(269.0, {"offset": 196.11, "drift": 0.0, "n_used": 40, "n_windows": 45, "stderr": 0.002})
+    monkeypatch.setattr(auto_match, "team_sync", lambda: fake)
+    monkeypatch.setattr(auto_match, "read_audio", lambda path: np.ones(16000, np.float32))
+    offset, info = auto_match.measure_offset("20261103_165422.mp4", "20261103_165851.mp4", log=lambda m: None)
+    hint, lag = fake.calls[0]
+    assert abs(196.11 - hint) <= lag  # 실제 시간 차가 탐색 범위 안에 있어야 찾을 수 있다
+    assert offset == pytest.approx(196.11) and info["warning"] is None
+
+
+def _sync_env(monkeypatch, measured):
+    import auto_match
+
+    def measure(v1, v2, log=print):
+        if isinstance(measured, Exception):
+            raise measured
+        return measured
+    monkeypatch.setattr(auto_match, "measure_offset", measure)
+    monkeypatch.setattr(auto_match, "sync_record", lambda videos, offset, info: {"offset_a_minus_b_s": offset, **info})
+    return auto_match
+
+
+def _offset_in(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["offset_a_minus_b_s"]
+
+
+def _write_offset(path, offset):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"offset_a_minus_b_s": offset}, f)
+
+
+def test_update_sync_keeps_existing_file_without_force(monkeypatch, tmp_path):
+    auto_match = _sync_env(monkeypatch, (1.0, {"warning": None}))
+    path = str(tmp_path / "sync.json")
+    _write_offset(path, 196.11)
+    assert auto_match.update_sync(path, {1: "a.mp4", 2: "b.mp4"}, log=lambda m: None) == "kept"
+    assert _offset_in(path) == 196.11
+
+
+def test_update_sync_force_backs_up_previous_file(monkeypatch, tmp_path):
+    auto_match = _sync_env(monkeypatch, (2.5, {"warning": None}))
+    path = str(tmp_path / "sync.json")
+    _write_offset(path, 196.11)
+    (tmp_path / "sync.unverified.json").write_text("{}", encoding="utf-8")  # 전에 약해서 따로 둔 결과
+    assert auto_match.update_sync(path, {1: "a.mp4", 2: "b.mp4"}, force=True, log=lambda m: None) == "written"
+    assert _offset_in(path) == 2.5 and _offset_in(path + ".bak") == 196.11
+    assert not (tmp_path / "sync.unverified.json").exists()  # 확정했으니 헷갈리지 않게 지운다
+    _sync_env(monkeypatch, (3.5, {"warning": None}))
+    auto_match.update_sync(path, {1: "a.mp4", 2: "b.mp4"}, force=True, log=lambda m: None)
+    assert _offset_in(path + ".bak") == 196.11 and _offset_in(path + ".bak1") == 2.5  # 처음 백업은 지우지 않는다
+
+
+def test_update_sync_sets_weak_measurement_aside(monkeypatch, tmp_path):
+    """일치 구간이 적은 소리 결과는 sync.json에 쓰지 않는다: court_map.load가 그 값으로 모든 시각을 옮기기 때문."""
+    auto_match = _sync_env(monkeypatch, (7.0, {"warning": "일치하는 구간이 적음"}))
+    path = str(tmp_path / "sync.json")
+    assert auto_match.update_sync(path, {1: "a.mp4", 2: "b.mp4"}, log=lambda m: None) == "unverified"
+    assert not os.path.exists(path) and _offset_in(str(tmp_path / "sync.unverified.json")) == 7.0
+
+
+def test_update_sync_reports_non_overlapping_audio_instead_of_crashing(monkeypatch, tmp_path):
+    auto_match = _sync_env(monkeypatch, ValueError("the two recordings do not overlap"))
+    path = str(tmp_path / "sync.json")
+    assert auto_match.update_sync(path, {1: "a.mp4", 2: "b.mp4"}, log=lambda m: None) == "failed"
+    assert not os.path.exists(path)
+
+
+def test_auto_match_sync_only_does_not_overwrite_without_force(monkeypatch, tmp_path):
+    auto_match = _sync_env(monkeypatch, (2.5, {"warning": None}))
+    monkeypatch.setattr(auto_match, "match_dir", lambda match: str(tmp_path))
+    for name in ("a.mp4", "b.mp4"):
+        (tmp_path / name).write_bytes(b"")
+    path = str(tmp_path / "sync.json")
+    _write_offset(path, 196.11)
+    videos = [str(tmp_path / "a.mp4"), str(tmp_path / "b.mp4")]
+    assert auto_match.main(videos + ["--match", "t", "--sync-only"]) == 1
+    assert _offset_in(path) == 196.11
+    assert auto_match.main(videos + ["--match", "t", "--sync-only", "--force"]) == 0
+    assert _offset_in(path) == 2.5
+
+
+def _write_match(out, video_dir, virtual):
+    os.makedirs(out, exist_ok=True)
+    cal = {"half": "east", "video": os.path.join(video_dir, "20261120_100000.mp4"), "t_sec": 100.0,
+           "H_near": np.eye(3).tolist(), "H_far": np.eye(3).tolist(), "version": 2,
+           "segments": [{"t0": 0.0, "t1": 200.0, "source": "auto", "H_near": np.eye(3).tolist(), "H_far": np.eye(3).tolist()}]}
+    with open(os.path.join(out, "calib_cam1.json"), "w", encoding="utf-8") as f:
+        json.dump(cal, f)
+    entry = {"source": "20261120_100000.mp4", "source_time_of_output_0_s": 12.5, "duration_s": 150.0}
+    if virtual:
+        entry["virtual"] = True
+    with open(os.path.join(out, "sync.json"), "w", encoding="utf-8") as f:
+        json.dump({"cameras": {"1": "20261120_100000_sync.mp4"}, "videos": {"20261120_100000_sync.mp4": entry}}, f)
+
+
+def test_load_points_virtual_copy_to_the_source_video(tmp_path):
+    """auto_match의 sync.json은 사본 파일을 만들지 않는다: 화면은 원본 영상의 (사본 시각 + 잘라 낸 시각) 프레임이다."""
+    import court_map
+
+    _write_match(str(tmp_path / "v"), str(tmp_path), virtual=True)
+    cal = court_map.load(1, str(tmp_path / "v"))
+    assert cal["video"].endswith("20261120_100000_sync.mp4")  # 팀 파이프라인이 쓰는 사본 시각 기준은 그대로
+    assert cal["source_video"] == os.path.join(str(tmp_path), "20261120_100000.mp4")
+    assert cal["source_offset_s"] == 12.5
+    _write_match(str(tmp_path / "r"), str(tmp_path), virtual=False)  # 실제로 잘라 낸 사본: 사본을 연다
+    assert "source_video" not in court_map.load(1, str(tmp_path / "r"))
+
+
+def test_view_calib_reads_source_video_at_shifted_time_for_virtual_copy(monkeypatch):
+    import view_calib
+
+    opened, seeks = [], []
+
+    class Cap:
+        def __init__(self, path):
+            opened.append(path)
+
+        def isOpened(self):
+            return True
+
+        def set(self, prop, value):
+            seeks.append(value)
+
+        def read(self):
+            return True, np.zeros((4, 4, 3), np.uint8)
+
+    monkeypatch.setattr(view_calib.cv2, "VideoCapture", Cap)
+    view_calib.open_reader({"video": "x_sync.mp4", "source_video": "x.mp4", "source_offset_s": 12.5}).at(5.0)
+    assert opened == ["x.mp4"] and seeks == [pytest.approx(17500.0)]
+    view_calib.open_reader({"video": "y_sync.mp4"}).at(5.0)
+    assert opened[-1] == "y_sync.mp4" and seeks[-1] == pytest.approx(5000.0)
+
+
+def test_calibrate_refuses_to_overwrite_existing_results_without_force(tmp_path):
+    import calibrate
+
+    for name in ("H_cam1.json", "calib_cam1.json"):
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit, match="FUTSAL_MATCH"):
+        calibrate.check_outputs(1, str(tmp_path), force=False)
+    assert calibrate.backup_name(str(tmp_path / "x.json")) == str(tmp_path / "x.json.bak")
+    assert calibrate.check_outputs(2, str(tmp_path), force=False) == []  # 다른 카메라는 그대로 진행
+    stale = calibrate.check_outputs(1, str(tmp_path), force=True)
+    calibrate.retire_outputs(stale)  # 새 클릭이 옛 calib_cam / _refined에 가려지지 않게 .bak으로 옮긴다
+    assert not (tmp_path / "calib_cam1.json").exists() and (tmp_path / "calib_cam1.json.bak").exists()
+    assert (tmp_path / "H_cam1.json.bak").exists()
+    (tmp_path / "H_cam1.json").write_text('{"second": 1}', encoding="utf-8")  # 다시 --force
+    calibrate.retire_outputs(calibrate.check_outputs(1, str(tmp_path), force=True))
+    assert (tmp_path / "H_cam1.json.bak").read_text(encoding="utf-8") == "{}"  # 처음 백업은 남는다
+    assert (tmp_path / "H_cam1.json.bak1").read_text(encoding="utf-8") == '{"second": 1}'
+
+
+F_SCREEN = np.array([[-1.0, 0, 1919], [0, 1, 0], [0, 0, 1]])
+H_MIRROR = np.diag([1.0, -1.0, 1.0]) @ H_NEAR @ F_SCREEN  # 반대쪽 모서리 카메라(1103 배치), 이미지 -> 코트
+G_MIRROR = front_facing(np.linalg.inv(H_MIRROR))
+MIRROR_CLICKS = project(G_MIRROR, CLICK_WORLD * [1.0, -1.0])[0].tolist()  # click_landmarks(mirror=True)의 순서
+
+
+def test_keypoint_init_reports_mirror_layout(monkeypatch):
+    import keypoint_init as ki
+
+    monkeypatch.setattr(ki, "detect", fake_detect({"halfway_left", "halfway_right", "circle_halfway_left",
+                                                   "circle_halfway_right", "near_10m", "far_10m"}))
+    assert ki.keypoint_calibrate(render(G_MIRROR), "east")["mirror"] is True
+    assert ki.keypoint_calibrate(render(G), "east")["mirror"] is False
+
+
+class MirrorSource(FakeSource):
+    def frame_at(self, t):
+        if t >= self.duration:
+            return None
+        shift = self.shift_at(t)
+        if shift is None:
+            return np.full((1080, 1920, 3), (60, 130, 50), np.uint8)
+        return render(translation(*shift) @ G_MIRROR, self.spec, seed=int(t * 10))
+
+
+def test_service_manual_clicks_use_the_mirror_layout(monkeypatch, tmp_path):
+    monkeypatch.setattr(svc, "_open", lambda video: MirrorSource(60, lambda t: (0, 0)))
+    result = {"status": "low_confidence", "t_sec": 20.0, "votes": 2, "windows": 5, "confidence": 0.3, "details": [],
+              "H_near": None, "H_far": None, "mirror": True}  # 세그멘테이션이 좌우 배치는 정했지만 확신이 낮음
+    monkeypatch.setattr(svc, "find_court", lambda *a, **k: result)
+    view = svc.propose("v.mp4", 1, half="east", root=str(tmp_path))
+    assert view["landmarks"][0] == "halfway line, right end"  # 반전 배치의 점 이름을 보여 준다
+    view = svc.submit_manual(view["session"], MIRROR_CLICKS, root=str(tmp_path))
+    assert view["warnings"] == []
+    done = svc.accept(view["session"], root=str(tmp_path), cfg=CFG)
+    cal = load(1, os.path.dirname(done["result"]))
+    assert cal["mirror"] is True
+    world = np.array([[-5.0, 2.0], [-12.0, -6.0]])
+    assert np.allclose(pixel_to_court(cal, project(G_MIRROR, world)[0], t=30.0), world, atol=0.1)
+
+
+def test_service_resolve_segment_keeps_the_mirror_layout(monkeypatch, tmp_path):
+    source = MirrorSource(70, lambda t: None if t < 12 else (0, 0))
+    monkeypatch.setattr(svc, "_open", lambda video: source)
+    result = {"status": "ok", "t_sec": 20.0, "votes": 5, "windows": 5, "confidence": 0.9, "details": [],
+              "H_near": H_MIRROR.tolist(), "H_far": H_MIRROR.tolist(), "mirror": True}
+    monkeypatch.setattr(svc, "find_court", lambda *a, **k: result)
+    root = str(tmp_path)
+    sid = svc.propose("v.mp4", 1, half="east", root=root, times=None)["session"]
+    svc.accept(sid, root=root, cfg=CFG)
+    flags = svc.review_flags(sid, root=root)["flags"]
+    source.shift_at = lambda t: (0, 0)
+    out = svc.resolve_segment(sid, flags[0]["index"], MIRROR_CLICKS, root=root)
+    assert out["resolved"] and out["warnings"] == []
+    with open(svc._result_path(svc._load(sid, root), root), encoding="utf-8") as f:
+        cal = json.load(f)
+    world = np.array([[-5.0, 2.0], [-12.0, -6.0]])
+    assert np.allclose(pixel_to_court(cal, project(G_MIRROR, world)[0], t=5.0), world, atol=0.1)
+
+
+def test_calibrate_auto_candidate_keeps_mirror_and_far_model(monkeypatch):
+    """calibrate.py --auto도 calib_service.find_court(세그멘테이션 -> 키포인트 -> 자세 탐색)를 쓰고 그 배치를 저장한다."""
+    import calibrate
+
+    monkeypatch.setattr(svc, "_open", lambda video: MirrorSource(60, lambda t: (0, 0)))
+    seg = {"status": "ok", "t_sec": 20.0, "votes": 5, "windows": 5, "confidence": 0.9, "method": "segmentation",
+           "H_near": H_MIRROR.tolist(), "H_far": H_MIRROR.tolist(), "mirror": True, "far_model": "free"}
+    monkeypatch.setattr(svc, "find_court", lambda *a, **k: seg)
+    r, d = calibrate.auto_candidate("v.mp4", "east", CourtSpec(), mirror=False)
+    assert r["status"] == "ok" and d["mirror"] is True and d["far_model"] == "free" and d["source"] == "auto"
+    assert np.allclose(np.array(d["H_near"]) / d["H_near"][2][2], H_MIRROR / H_MIRROR[2, 2])
+    pose = {**seg, "method": "pose_grid", "mirror": None, "far_model": None}  # 자세 탐색은 배치를 모른다: --mirror를 따른다
+    monkeypatch.setattr(svc, "find_court", lambda *a, **k: pose)
+    _, d = calibrate.auto_candidate("v.mp4", "east", CourtSpec(), mirror=True)
+    assert d["mirror"] is True and "far_model" not in d
+
+
+def test_calibrate_auto_candidate_returns_original_pixels_for_4k_video(monkeypatch):
+    """find_court는 세로 1080으로 줄인 프레임에서 푼다: 저장하는 행렬은 원본(4K) 픽셀 기준이어야 한다."""
+    import calibrate
+
+    class Big(MirrorSource):
+        def frame_at(self, t):
+            f = super().frame_at(t)
+            return None if f is None else cv2.resize(f, None, fx=2, fy=2)
+
+    monkeypatch.setattr(svc, "_open", lambda video: Big(60, lambda t: (0, 0)))
+    seg = {"status": "ok", "t_sec": 20.0, "votes": 5, "windows": 5, "confidence": 0.9, "method": "segmentation",
+           "H_near": H_MIRROR.tolist(), "H_far": H_MIRROR.tolist(), "mirror": True}  # 작업 해상도(1080) 기준
+    monkeypatch.setattr(svc, "find_court", lambda *a, **k: seg)
+    _, d = calibrate.auto_candidate("v.mp4", "east", CourtSpec())
+    world = np.array([[-5.0, 2.0], [-12.0, -6.0]])
+    px_4k = project(G_MIRROR, world)[0] * 2
+    assert np.allclose(pixel_to_court({"half": "east", **d}, px_4k), world, atol=0.01)
+
+
+def test_calibrate_auto_candidate_reports_portrait_video_instead_of_crashing(monkeypatch):
+    import calibrate
+
+    class Portrait(FakeSource):
+        def frame_at(self, t):
+            return np.zeros((1920, 1080, 3), np.uint8)
+
+    monkeypatch.setattr(svc, "_open", lambda video: Portrait(60, lambda t: (0, 0)))
+    r, d = calibrate.auto_candidate("v.mp4", "east", CourtSpec())
+    assert d is None and r["status"] == "failed" and "세로" in r["reason"]

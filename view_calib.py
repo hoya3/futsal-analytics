@@ -20,17 +20,20 @@ PANEL = (960, 540)
 
 
 class Reader:
-    """시각으로 프레임을 읽는다. 조금 앞으로 가는 요청은 탐색 없이 이어 읽어 재생을 빠르게 한다."""
+    """시각으로 프레임을 읽는다. 조금 앞으로 가는 요청은 탐색 없이 이어 읽어 재생을 빠르게 한다.
+    offset: 요청 시각에 더할 초. 가상 사본(auto_match sync.json)은 원본 영상의 (사본 시각 + offset) 프레임을 읽는다."""
 
-    def __init__(self, path):
+    def __init__(self, path, offset=0.0):
         path = resolve_video(path)
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise FileNotFoundError(f"영상을 열 수 없습니다: {path}")
+        self.offset = float(offset)
         self.pos = None
         self.frame = None
 
     def at(self, t):
+        t = t + self.offset
         if self.pos is None or not 0 <= t - self.pos <= 1.0:
             self.cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
             ok, self.frame = self.cap.read()
@@ -43,6 +46,13 @@ class Reader:
             ok, self.frame = self.cap.retrieve()
         self.pos = t if ok else None
         return self.frame if ok else None
+
+
+def open_reader(cal):
+    """court_map.load 결과의 영상. 가상 사본이면 사본 파일이 없으므로 원본을 열고 시각을 옮긴다."""
+    if cal.get("source_video"):
+        return Reader(cal["source_video"], cal.get("source_offset_s", 0.0))
+    return Reader(cal["video"])
 
 
 def segment_at(cal, t):
@@ -58,7 +68,7 @@ class View:
         for n, cal in self.cals.items():
             if "segments" not in cal:
                 raise SystemExit(f"cam{n}: 시간별 캘리브레이션이 없습니다. 먼저 track.py를 실행하세요.")
-        self.readers = {n: Reader(cal["video"]) for n, cal in self.cals.items()}
+        self.readers = {n: open_reader(cal) for n, cal in self.cals.items()}
         self.spec = spec_of(self.cals[1])
         self.duration = min(cal["segments"][-1]["t1"] for cal in self.cals.values())
 

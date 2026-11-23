@@ -100,8 +100,18 @@ def _view(s):
             "t": cand.get("t_sec", s.get("frame_t")), "frame": s.get("frame"), "overlay": s.get("overlay") if cand else None,
             "confidence": cand.get("confidence"), "source": cand.get("source"), "warnings": s.get("warnings", []),
             "H_near": cand.get("H_near"), "H_far": cand.get("H_far"), "votes": s.get("votes"), "windows": s.get("windows"),
-            "method": s.get("method"),
-            "landmarks": [lm["name"] for lm in click_landmarks(spec_of(s))]}
+            "method": s.get("method"), "mirror": _mirror_of(s),
+            "landmarks": [lm["name"] for lm in click_landmarks(spec_of(s), _mirror_of(s))]}
+
+
+def _mirror_of(s):
+    """세션의 좌우 배치. 후보가 있으면 그 값, 없으면 자동 인식이 정한 값(세그멘테이션은 확신이 낮아도 배치는 정한다)."""
+    cand = s.get("candidate") or {}
+    if "mirror" in cand:
+        return bool(cand["mirror"])
+    if "mirror" in (cand.get("calibration") or {}):
+        return bool(cand["calibration"]["mirror"])
+    return bool(s.get("mirror"))
 
 
 def _write_frame(s, frame, t, root):
@@ -149,7 +159,7 @@ def propose(video, cam, spec=DEFAULT_SPEC, half=None, root=DEFAULT_ROOT, times=N
 
     result = find_court(source, half, spec, times, cfg, log=log)
     s.update(status=result["status"], method=result.get("method", "pose_grid"), votes=result.get("votes"),
-             windows=result.get("windows"), details=result.get("details"))
+             windows=result.get("windows"), details=result.get("details"), mirror=result.get("mirror"))
     t = float(result.get("t_sec", source.duration * 0.5))
     frame = median_of(source, t)
     if frame is None:
@@ -192,9 +202,10 @@ def line_quality(frame_img, H_near, half, spec):
     return line_score(to_ridge(frame_img), front_facing(np.linalg.inv(np.array(H_near))), pts)
 
 
-def _solve_manual(frame_img, clicks, half, spec, video, t):
-    """클릭 -> 정밀화 -> 품질 검사. (캘리브레이션 dict, 일치율, 경고 목록)을 돌려준다."""
-    lms = click_landmarks(spec)
+def _solve_manual(frame_img, clicks, half, spec, video, t, mirror=False):
+    """클릭 -> 정밀화 -> 품질 검사. (캘리브레이션 dict, 일치율, 경고 목록)을 돌려준다.
+    mirror: 좌우 반전 배치(1103). 클릭은 click_landmarks(spec, mirror)의 순서로 받는다."""
+    lms = click_landmarks(spec, mirror)
     h, w = frame_img.shape[:2]
     if not REQUIRED_CLICKS <= len(clicks) <= len(lms):
         raise SessionError(f"클릭은 {REQUIRED_CLICKS}~{len(lms)}개여야 합니다 (받은 개수: {len(clicks)}). 확인 클릭은 건너뛰면 null")
@@ -204,7 +215,7 @@ def _solve_manual(frame_img, clicks, half, spec, video, t):
         raise SessionError("화면 밖의 클릭이 있습니다")
     try:
         result = manual_result(clicks, lms, half, spec)
-        d = manual_json(result, clicks, lms, half, spec, video, t)
+        d = manual_json(result, clicks, lms, half, spec, video, t, mirror=mirror)
     except (cv2.error, np.linalg.LinAlgError, ValueError) as e:
         raise SessionError(f"클릭으로 코트를 계산할 수 없습니다. 점의 순서와 위치를 확인해 주세요. ({e})") from e
 
@@ -233,9 +244,13 @@ def _solve_manual(frame_img, clicks, half, spec, video, t):
     return d, score, warnings
 
 
-def submit_manual(session_id, clicks, t=None, root=DEFAULT_ROOT):
-    """7클릭을 받아 후보를 만든다. clicks: frame 이미지 기준 [[x, y], ...] (landmarks 순서)."""
+def submit_manual(session_id, clicks, t=None, root=DEFAULT_ROOT, mirror=None):
+    """7클릭을 받아 후보를 만든다. clicks: frame 이미지 기준 [[x, y], ...] (landmarks 순서).
+    mirror: 좌우 반전 배치. None이면 세션이 아는 값(자동 인식이 정한 배치, 없으면 기본 배치)."""
     s = _load(session_id, root)
+    if mirror is None:
+        mirror = _mirror_of(s)
+    s["mirror"] = bool(mirror)
     if s["state"] == "done":
         raise SessionError("이미 끝난 세션입니다. 코트를 확정 못 한 구간은 resolve_segment를 쓰세요.")
     t = float(s["frame_t"] if t is None else t)
@@ -243,7 +258,7 @@ def submit_manual(session_id, clicks, t=None, root=DEFAULT_ROOT):
     img = median_of(source, t)
     if img is None:
         raise SessionError(f"t={t}초의 프레임을 읽을 수 없습니다")
-    d, score, warnings = _solve_manual(img, clicks, s["half"], spec_of(s), s["video"], t)
+    d, score, warnings = _solve_manual(img, clicks, s["half"], spec_of(s), s["video"], t, s["mirror"])
     cand = {"source": "manual", "t_sec": t, "H_near": d["H_near"], "H_far": d["H_far"], "confidence": round(score, 3), "calibration": d}
     s.update(state="needs_review", candidate=cand, warnings=warnings, status="suspect" if warnings else "ok")
     _write_frame(s, img, t, root)
@@ -340,7 +355,8 @@ def resolve_segment(session_id, index, clicks, t=None, root=DEFAULT_ROOT, confir
     img = _open_scaled(s["video"]).frame_at(t)  # 카메라가 움직이는 구간일 수 있어 중앙값이 아닌 그 순간의 프레임을 쓴다
     if img is None:
         raise SessionError(f"t={t}초의 프레임을 읽을 수 없습니다")
-    d, score, warnings = _solve_manual(img, clicks, s["half"], spec_of(s), s["video"], t)
+    # 구간 행렬은 같은 결과의 다른 구간과 같은 배치여야 한다 (아니면 그 구간만 y가 뒤집힌다)
+    d, score, warnings = _solve_manual(img, clicks, s["half"], spec_of(s), s["video"], t, bool(result.get("mirror")))
     if warnings and not confirm_warnings:
         return {"session": s["id"], "resolved": False, "confidence": round(score, 3), "warnings": warnings}
     seg.update(source="manual", H_near=_to_original(d["H_near"], s["scale"]), H_far=_to_original(d["H_far"], s["scale"]), score=score)
@@ -367,6 +383,9 @@ def main(argv=None):
         c.add_argument("session")
         if name == "frame":
             c.add_argument("t", type=float)
+        if name == "manual":
+            c.add_argument("--mirror", action="store_true", default=None,
+                           help="좌우 반전 배치(보이는 사이드라인이 화면 왼쪽, 1103)로 클릭. 생략하면 자동 인식이 정한 배치")
         if name in ("manual", "resolve"):
             c.add_argument("--clicks", required=True, help='JSON, 예: "[[385,274],[1061,316],[1582,350],[1199,735],[377,398],[905,217],[1668,244]]"')
             c.add_argument("--t", type=float)
@@ -382,7 +401,7 @@ def main(argv=None):
         elif args.cmd == "frame":
             out = frame(args.session, args.t, r)
         elif args.cmd == "manual":
-            out = submit_manual(args.session, json.loads(args.clicks), args.t, r)
+            out = submit_manual(args.session, json.loads(args.clicks), args.t, r, args.mirror)
         elif args.cmd == "accept":
             out = accept(args.session, r, args.confirm_warnings)
         elif args.cmd == "reject":

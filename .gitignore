@@ -34,3 +34,7 @@ out/*/auto_match.json
 
 # auto_match.py를 시험으로 돌린 결과 (--match autotest*)
 out/autotest*/
+
+# 덮어쓰기 전 백업(calibrate.py --force, auto_match.py --force)과 확인하지 않은 시간 차
+out/**/*.bak*
+out/*/sync.unverified.json

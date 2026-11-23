@@ -51,7 +51,10 @@ def load(n, out_dir=None):
     if file_name(cal["video"]) == name:  # 동기화 영상으로 직접 추적한 결과는 이미 그 시각이다
         return cal
     entry = sync["videos"][name]
-    return to_sync_time(cal, sibling_path(cal["video"], name), entry["source_time_of_output_0_s"], entry["duration_s"])
+    moved = to_sync_time(cal, sibling_path(cal["video"], name), entry["source_time_of_output_0_s"], entry["duration_s"])
+    if entry.get("virtual"):  # auto_match: 사본 파일은 없다. 화면은 원본 영상의 (사본 시각 + source_offset_s) 프레임
+        moved.update(source_video=cal["video"], source_offset_s=entry["source_time_of_output_0_s"])
+    return moved
 
 
 def sibling_path(path, name):

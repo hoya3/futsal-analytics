@@ -62,7 +62,7 @@ def keypoint_calibrate(frame, half, spec=DEFAULT_SPEC, model=None, try_flip=True
     """{status, H_near, H_far, n_near, n_far, confidence, flipped}. status: ok / failed(지점 부족).
     try_flip: 좌우 반전한 프레임으로도 풀어 흰 선 일치율이 높은 쪽을 쓴다. 카메라가 반대쪽 모서리에 서면(1103 촬영)
     화면이 좌우 반전이라, 그 배치를 덜 본 모델도 반전 프레임에서는 지점을 찾는다 (반전 결과는 원래 픽셀로 되돌린다)."""
-    best = {**_calibrate_once(frame, half, spec, model), "flipped": False}
+    best = {**_calibrate_once(frame, half, spec, model), "flipped": False, "mirror": False}
     if try_flip:
         f = _calibrate_once(np.ascontiguousarray(frame[:, ::-1]), half, spec, model)
         if f["status"] == "ok" and (best["status"] != "ok" or f["confidence"] > best["confidence"]):
@@ -76,7 +76,8 @@ def unflip(r, width, half):
     M = np.diag([1.0, -1.0, 1.0])
     H_near, H_far = M @ np.array(r["H_near"]) @ F, M @ np.array(r["H_far"]) @ F
     G_east = front_facing(np.linalg.inv((np.eye(3) if half == "east" else ROT180) @ H_near))
-    return {**r, "H_near": H_near.tolist(), "H_far": H_far.tolist(), "_G": G_east, "flipped": True}
+    # 반전 프레임에서 풀렸다 = 보이는 사이드라인이 화면 왼쪽인 배치(1103). calib_service가 mirror로 저장해 가상 클릭·점 이름에 쓴다
+    return {**r, "H_near": H_near.tolist(), "H_far": H_far.tolist(), "_G": G_east, "flipped": True, "mirror": True}
 
 
 def _calibrate_once(frame, half, spec=DEFAULT_SPEC, model=None):

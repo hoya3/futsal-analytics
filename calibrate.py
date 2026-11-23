@@ -7,8 +7,10 @@
           먼 쪽 코너 2점으로 시작하고, refine.py가 하프라인 위의 모든 점은 H_near가 놓은 자리에 고정한 채
           코너와 흰 선에 맞추므로, 두 호모그래피가 하프라인 전체에서 일치한다.
 
-사용법: python calibrate.py camera1.mp4 camera2.mp4 [--auto] [--mirror] [--court 38x18]  (이미지도 가능; "-"는 해당 카메라 건너뜀, 예: - camera2.mp4)
-  --auto: 자동 인식 후보를 먼저 보여 준다 (y = 승인, n 또는 실패 = 5클릭).
+사용법: python calibrate.py camera1.mp4 camera2.mp4 [--auto] [--mirror] [--force] [--court 38x18]  (이미지도 가능; "-"는 해당 카메라 건너뜀, 예: - camera2.mp4)
+  --auto: 자동 인식 후보(calib_service.find_court: 세그멘테이션 -> 키포인트 -> 자세 탐색)를 먼저 보여 준다 (y = 승인, n 또는 실패 = 7클릭).
+  --force: 그 카메라의 결과(H_cam, H_cam_refined, calib_cam)가 이미 있어도 다시 보정한다. 기존 파일은 .bak으로 옮긴다.
+           없으면 멈춘다: FUTSAL_MATCH를 안 정하면 1008 결과를 덮어쓰게 되기 때문.
   t=60 s에서 시작(영상 처음 ~30 s 동안 폰이 움직였음). 랜드마크를 아무도 가리지 않는 프레임을 고른다:
   a/d = -/+ 10 s, z/c = -/+ 1 s (첫 클릭 전에만).
   좌/우는 화면에 보이는 기준. 미니맵(왼쪽 아래)에 다음 점이 빨간색으로 표시된다.
@@ -28,9 +30,10 @@ from dataclasses import asdict
 import cv2
 import numpy as np
 
-from auto_init import auto_calibrate_video, median_of
-from calib_core import (MISCLICK_PX, REQUIRED_CLICKS, Source, click_landmarks, click_residuals_px, draw_overlay, manual_json,
-                        manual_result, match_dir, out_path)
+import calib_service as svc
+from auto_init import median_of
+from calib_core import (MISCLICK_PX, REQUIRED_CLICKS, Source, backup_name, click_landmarks, click_residuals_px, draw_overlay,
+                        manual_json, manual_result, match_dir, out_path)
 from court import DEFAULT_SPEC, CourtSpec, court_lines
 
 
@@ -173,17 +176,60 @@ class Calibrator:
         cv2.imwrite(os.path.join(folder, stem + "_overlay.jpg"), self.render())
 
 
-def review_auto(n, path, half, spec):
-    """자동 인식 후보를 보여 준다. y = 승인(저장하고 True), n = 5클릭으로 진행(False). 후보가 없어도 False."""
-    src = Source(path)
-    print(f"cam{n}: 자동 인식 중 (약 3분)...", flush=True)
-    r = auto_calibrate_video(src, half, spec, log=lambda m: print(m, flush=True))
+OUTPUT_NAMES = ("H_cam{n}.json", "H_cam{n}_refined.json", "calib_cam{n}.json")
+
+
+def check_outputs(n, out_dir, force=False):
+    """카메라 n의 기존 결과 파일 목록. 있는데 force가 아니면 멈춘다: 회차를 안 정하면 1008 결과를 덮어쓰고,
+    새 클릭(H_cam)을 저장해도 옛 calib_cam / H_cam_refined가 남아 있으면 court_map이 그것을 계속 쓴다."""
+    existing = [p for p in (os.path.join(out_dir, name.format(n=n)) for name in OUTPUT_NAMES) if os.path.exists(p)]
+    if existing and not force:
+        match = os.environ.get("FUTSAL_MATCH") or "(지정 안 함 -> 1008)"
+        raise SystemExit(f"{out_dir}에 이미 cam{n} 결과가 있습니다: {', '.join(os.path.basename(p) for p in existing)}.\n"
+                         f"  다른 경기면 FUTSAL_MATCH를 정하세요 (지금 {match}).\n"
+                         "  같은 경기를 다시 보정하려면 --force (기존 파일은 .bak으로 옮기고, 그다음 refine.py와 track.py를 다시 돌립니다)")
+    return existing
+
+
+def retire_outputs(paths):
+    """옛 결과를 <이름>.bak(이미 있으면 .bak1 ...)으로 옮긴다 (지우지 않는다)."""
+    for p in paths:
+        if os.path.exists(p):
+            os.replace(p, backup_name(p))
+
+
+def auto_candidate(path, half, spec, mirror=False, log=lambda *_: None):
+    """calib_service.find_court(세그멘테이션 -> 키포인트 -> 자세 탐색)로 자동 후보. (결과, 저장할 dict 또는 None).
+    좌우 배치(mirror)와 먼 하프 모델(far_model)은 모델이 정한 값을 쓰고, 자세 탐색처럼 모르면 --mirror를 따른다.
+    행렬은 calib_service와 같이 작업 해상도(세로 1080)에서 구해 원본 영상 픽셀로 되돌린다."""
+    try:
+        source = svc._open_scaled(path)
+    except svc.SessionError as e:  # 세로 영상, 읽을 수 없는 프레임: 7클릭으로 넘어간다
+        return {"status": "failed", "reason": str(e)}, None
+    r = svc.find_court(source, half, spec, log=log)
     if r["status"] != "ok":
-        print(f"cam{n}: 자동 인식 실패 ({r['status']}, {r.get('votes', 0)}/{r.get('windows', 0)}표) -> 5클릭으로 진행")
-        return False
-    frame = median_of(src, r["t_sec"])
-    win = f"cam{n} auto - y: accept, n: manual"
-    view = draw_overlay(frame, np.array(r["H_near"]), np.array(r["H_far"]), half, spec)
+        return r, None
+    found = r.get("mirror")
+    d = {"half": half, "video": path, "t_sec": r["t_sec"], "spec": asdict(spec), "source": "auto",
+         "mirror": bool(mirror if found is None else found),
+         "H_near": svc._to_original(r["H_near"], source.scale), "H_far": svc._to_original(r["H_far"], source.scale)}
+    if r.get("far_model"):
+        d["far_model"] = r["far_model"]
+    return r, d
+
+
+def review_auto(n, path, half, spec, mirror=False):
+    """자동 인식 후보를 보여 준다. (승인했나, 7클릭에 쓸 좌우 배치). y = 승인(저장), n = 7클릭으로 진행.
+    n으로 넘어가도 자동 인식이 정한 좌우 배치를 7클릭 화면에 넘긴다 (--mirror를 빠뜨린 1103 배치)."""
+    print(f"cam{n}: 자동 인식 중 (세그멘테이션 모델이 있으면 약 1분, 없으면 몇 분)...", flush=True)
+    r, d = auto_candidate(path, half, spec, mirror, log=lambda m: print(m, flush=True))
+    if d is None:
+        reason = r.get("reason") or f"{r['status']}, {r.get('votes', 0)}/{r.get('windows', 0)}표"
+        print(f"cam{n}: 자동 인식 실패 ({reason}) -> 7클릭으로 진행")
+        return False, bool(mirror if r.get("mirror") is None else r["mirror"])
+    frame = median_of(Source(path), r["t_sec"])
+    win = f"cam{n} auto ({r.get('method', 'pose_grid')}) - y: accept, n: manual"
+    view = draw_overlay(frame, np.array(d["H_near"]), np.array(d["H_far"]), half, spec)
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win, 1280, 720)
     while True:
@@ -193,17 +239,16 @@ def review_auto(n, path, half, spec):
             break
     cv2.destroyWindow(win)
     if key == ord("n"):
-        return False
-    d = {"half": half, "video": path, "t_sec": r["t_sec"], "spec": asdict(spec), "source": "auto",
-         "H_near": r["H_near"], "H_far": r["H_far"]}
+        return False, d["mirror"]
     os.makedirs(match_dir(), exist_ok=True)
+    retire_outputs(check_outputs(n, match_dir(), force=True))  # main이 이미 --force를 확인했다
     cv2.imwrite(out_path(f"frame_cam{n}.jpg"), frame)
     cv2.imwrite(out_path(f"H_cam{n}_overlay.jpg"), view)
     for name in (out_path(f"H_cam{n}.json"), out_path(f"H_cam{n}_refined.json")):  # 자동 후보는 이미 흰 선에 맞춰져 있다
         with open(name, "w", encoding="utf-8") as f:
             json.dump(d, f, indent=2)
     print(f"cam{n}: 자동 후보 승인 -> out/H_cam{n}_refined.json")
-    return True
+    return True, d["mirror"]
 
 
 def run_camera(n, path, half, t=60.0, spec=DEFAULT_SPEC, mirror=False):  # 처음 ~30 s 동안은 두 폰 모두 아직 조정 중이었음
@@ -246,6 +291,7 @@ def run_camera(n, path, half, t=60.0, spec=DEFAULT_SPEC, mirror=False):  # 처�
             return False
         elif key == 13 and cal.result and cal.ready:
             os.makedirs(match_dir(), exist_ok=True)
+            retire_outputs(check_outputs(n, match_dir(), force=True))  # main이 이미 --force를 확인했다
             cal.save(out_path(f"H_cam{n}.json"), video=path)
             print(f"cam{n}: facing {cal.half}, t={cal.t:.0f}s -> out/H_cam{n}.json")
             cv2.destroyWindow(win)
@@ -265,10 +311,15 @@ if __name__ == "__main__":
     use_auto = "--auto" in args  # 자동 후보를 먼저 보여 주고 y/n으로 고른다
     if use_auto:
         args.remove("--auto")
-    for n, (path, half) in enumerate(zip(args[:2], ("east", "west")), start=1):
-        if path == "-":  # 이 카메라의 기존 캘리브레이션 유지
+    force = "--force" in args  # 이미 있는 결과를 .bak으로 옮기고 다시 보정
+    if force:
+        args.remove("--force")
+    cams = [(n, path, half) for n, (path, half) in enumerate(zip(args[:2], ("east", "west")), start=1) if path != "-"]
+    for n, _, _ in cams:  # 창을 열기 전에: 다른 회차 결과를 덮어쓰지 않게
+        check_outputs(n, match_dir(), force)
+    for n, path, half in cams:  # "-"인 카메라는 기존 캘리브레이션 유지
+        accepted, cam_mirror = review_auto(n, path, half, spec, mirror) if use_auto else (False, mirror)
+        if accepted:
             continue
-        if use_auto and review_auto(n, path, half, spec):
-            continue
-        if not run_camera(n, path, half, spec=spec, mirror=mirror):
+        if not run_camera(n, path, half, spec=spec, mirror=cam_mirror):
             break
