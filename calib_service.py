@@ -50,12 +50,18 @@ class ScaledSource:
 
     def __init__(self, source, scale):
         self.source, self.scale, self.duration = source, scale, source.duration
+        if hasattr(source, "clone"):  # 감싼 영상이 복사본을 열 수 있을 때만 병렬로 읽는다 (calib_core.map_frames)
+            self.clone = lambda: ScaledSource(source.clone(), scale)
 
     def frame_at(self, t):
         frame = self.source.frame_at(t)
         if frame is None or self.scale == 1.0:
             return frame
         return cv2.resize(frame, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA)
+
+    def close(self):
+        if hasattr(self.source, "close"):
+            self.source.close()
 
 
 def _open(video):

@@ -223,6 +223,7 @@ class Source:
 
     def __init__(self, path):
         path = resolve_video(path)
+        self.path = path
         self.is_video = path.lower().endswith(VIDEO_EXTS)
         if self.is_video:
             self.cap = cv2.VideoCapture(path)
@@ -241,6 +242,67 @@ class Source:
         self.cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok, frame = self.cap.read()
         return frame if ok else None
+
+    def clone(self):
+        """같은 영상을 따로 연 Source. VideoCapture는 스레드 사이에 나눠 쓸 수 없어 스레드마다 하나씩 연다."""
+        return Source(self.path) if self.is_video else self
+
+    def close(self):
+        if self.is_video:
+            self.cap.release()
+
+
+DECODE_WORKERS = 4  # 병렬로 프레임을 읽는 스레드 수 (스레드마다 영상을 따로 연다)
+
+
+def map_frames(source, items, fn, workers=DECODE_WORKERS):
+    """items마다 fn(src, item)을 계산해 items 순서대로 돌려주는 제너레이터.
+
+    프레임 탐색(HEVC 1080p 디코딩, 이 노트북에서 1회 약 2.5 s)과 그 프레임의 영상 처리가 대부분의 시간을 쓰므로,
+    스레드마다 영상을 따로 열어(source.clone()) 동시에 처리한다. OpenCV는 디코딩과 필터 중에 GIL을 놓는다.
+    fn에는 그 스레드의 src가 넘어가므로 fn은 src.frame_at만 쓰고 공유 상태를 바꾸지 않아야 한다.
+    source에 clone이 없거나(테스트의 가짜 영상) workers <= 1이면 원래 source로 차례대로 계산한다(결과는 같다)."""
+    items = list(items)
+    if workers <= 1 or len(items) <= 1 or not hasattr(source, "clone"):
+        for item in items:
+            yield fn(source, item)
+        return
+
+    import queue
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool_sources = queue.SimpleQueue()  # 쉬는 영상: 작업이 하나 꺼내 쓰고 돌려놓는다
+    opened = []
+
+    def run(item):
+        try:
+            src = pool_sources.get_nowait()
+        except queue.Empty:
+            src = source.clone()
+            opened.append(src)
+        try:
+            return fn(src, item)
+        finally:
+            pool_sources.put(src)
+
+    ahead = 2 * workers  # 미리 계산해 두는 개수: 결과(프레임, 선 맵)가 메모리에 쌓이지 않게 묶어 둔다
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        pending = [ex.submit(run, item) for item in items[:ahead]]
+        nxt = len(pending)
+        try:
+            while pending:
+                result = pending.pop(0).result()
+                if nxt < len(items):
+                    pending.append(ex.submit(run, items[nxt]))
+                    nxt += 1
+                yield result
+        finally:
+            for f in pending:
+                f.cancel()
+            ex.shutdown(wait=True)
+            for src in opened:
+                if src is not source and hasattr(src, "close"):
+                    src.close()
 
 
 def click_residuals_px(result, clicks, lms):

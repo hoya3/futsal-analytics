@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass
 import cv2
 import numpy as np
 
-from calib_core import Source, draw_overlay, front_facing, in_half, out_path
+from calib_core import DECODE_WORKERS, Source, draw_overlay, front_facing, in_half, map_frames, out_path
 from court import DEFAULT_SPEC, spec_of
 from court_map import load_anchor
 from refine import (CIRCLE_PAD, FAR_MARGIN, FAR_MODELS, align_far, far_anchors, halfway_gap_m, icp_align, project,
@@ -54,6 +54,7 @@ class TrackConfig:
     use_features: bool = True
     feature_radius: int = 4  # 특징점 이동 주변 흰 선 탐색 반경 (px)
     feature_min_inliers: int = 20  # 같은 이동을 가리키는 매칭 수. 우연한 매칭은 한 점에 모이지 않는다
+    workers: int = DECODE_WORKERS  # 프레임 읽기와 선 맵 계산을 병렬로 하는 스레드 수 (1이면 차례대로, 결과는 같다)
 
 
 @dataclass
@@ -67,14 +68,15 @@ class Sample:
 
 
 FEATURE_SCALE = 0.5  # 특징점은 절반 해상도에서 찾는다
-_CLAHE = cv2.createCLAHE(3.0, (8, 8))  # 밝기 평준화: 야간 조명이 켜져도 낮 프레임과 맞는다 (1103 cam1, 2845 s)
 
 
 def describe(frame):
     """배경 특징점 (좌표는 원본 px, 기술자). 프레임이 없으면 None."""
     if frame is None:
         return None
-    gray = _CLAHE.apply(cv2.cvtColor(cv2.resize(frame, None, fx=FEATURE_SCALE, fy=FEATURE_SCALE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY))
+    # 밝기 평준화: 야간 조명이 켜져도 낮 프레임과 맞는다 (1103 cam1, 2845 s). CLAHE 객체는 스레드 사이에 나눠 쓰지 않는다
+    clahe = cv2.createCLAHE(3.0, (8, 8))
+    gray = clahe.apply(cv2.cvtColor(cv2.resize(frame, None, fx=FEATURE_SCALE, fy=FEATURE_SCALE, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY))
     kp, desc = cv2.SIFT_create(3000).detectAndCompute(gray, None)
     if desc is None or len(kp) < 10:
         return None
@@ -175,6 +177,22 @@ def segment_lines_px(seg, half, model, shape, margin=8):
     return np.concatenate(out)
 
 
+def _drift_row(source, t, seg, half, model, cfg):
+    """시각 t 주변 프레임을 합친 영상에서 구간 행렬 대비 서브픽셀 이동 [t, dx, dy]. 선이 잘 안 보이면 None."""
+    times = np.clip(np.linspace(t - cfg.drift_span, t + cfg.drift_span, cfg.drift_frames), seg["t0"], seg["t1"])
+    frames = [f for f in (source.frame_at(float(x)) for x in times) if f is not None]
+    if not frames:
+        return None
+    ridge = to_ridge(np.median(np.stack(frames), axis=0).astype(np.uint8))
+    px = segment_lines_px(seg, half, model, ridge.shape)
+    if len(px) < 100:
+        return None
+    dx, dy, _ = subpixel_shift(cv2.GaussianBlur(ridge, (0, 0), 1.5), px)
+    hit = float((ridge[np.rint(px[:, 1] + dy).astype(int).clip(0, ridge.shape[0] - 1),
+                       np.rint(px[:, 0] + dx).astype(int).clip(0, ridge.shape[1] - 1)] > HIT_THRESHOLD).mean())
+    return [float(t), dx, dy] if hit >= cfg.min_score else None
+
+
 def measure_drift(source, result, cfg=TrackConfig(), log=lambda *_: None):
     """확정된 구간마다 구간 행렬 대비 서브픽셀 평행이동을 drift_step 간격으로 재서 seg["drift"] = [[t, dx, dy], ...]에 넣는다.
     가까운 쪽과 먼 쪽에 같은 이동을 주므로 하프라인 연결은 유지된다. 선이 잘 안 보인 시각은 버리고, 3점 이동 중앙값으로 튐을 누른다."""
@@ -186,20 +204,10 @@ def measure_drift(source, result, cfg=TrackConfig(), log=lambda *_: None):
         times = np.arange(seg["t0"] + cfg.drift_step / 2, seg["t1"], cfg.drift_step)
         if len(times) == 0:
             times = np.array([(seg["t0"] + seg["t1"]) / 2])
-        rows = []
-        for t in times:
-            frames = [f for f in (source.frame_at(float(x)) for x in np.clip(np.linspace(t - cfg.drift_span, t + cfg.drift_span, cfg.drift_frames), seg["t0"], seg["t1"])) if f is not None]
-            if not frames:
-                continue
-            ridge = to_ridge(np.median(np.stack(frames), axis=0).astype(np.uint8))
-            px = segment_lines_px(seg, result["half"], model, ridge.shape)
-            if len(px) < 100:
-                continue
-            dx, dy, _ = subpixel_shift(cv2.GaussianBlur(ridge, (0, 0), 1.5), px)
-            hit = float((ridge[np.rint(px[:, 1] + dy).astype(int).clip(0, ridge.shape[0] - 1),
-                               np.rint(px[:, 0] + dx).astype(int).clip(0, ridge.shape[1] - 1)] > HIT_THRESHOLD).mean())
-            if hit >= cfg.min_score:
-                rows.append([float(t), dx, dy])
+        def drift_at(src, t, seg=seg):
+            return _drift_row(src, t, seg, result["half"], model, cfg)
+
+        rows = [row for row in map_frames(source, times, drift_at, cfg.workers) if row is not None]
         if rows:
             d = np.array(rows)
             if len(d) >= 3:
@@ -211,11 +219,13 @@ def measure_drift(source, result, cfg=TrackConfig(), log=lambda *_: None):
     return result
 
 
-def sample_at(source, t, G, pts, center, cfg, floor, frame=None, radius=None, widen=True):
-    frame = source.frame_at(t) if frame is None else frame
-    if frame is None:
-        return Sample(t, *center, 0.0)
-    ridge = to_ridge(frame)
+def sample_at(source, t, G, pts, center, cfg, floor, frame=None, radius=None, widen=True, ridge=None):
+    """ridge(to_ridge(frame))를 주면 프레임을 읽거나 선 맵을 다시 계산하지 않는다."""
+    if ridge is None:
+        frame = source.frame_at(t) if frame is None else frame
+        if frame is None:
+            return Sample(t, *center, 0.0)
+        ridge = to_ridge(frame)
     dx, dy, score = estimate_shift(ridge, G, pts, center, radius or cfg.radius)
     if widen and score < floor:  # 폰을 크게 건드린 경우: 넓게 다시 찾는다
         wide = estimate_shift(ridge, G, pts, center, cfg.wide_radius)
@@ -224,23 +234,32 @@ def sample_at(source, t, G, pts, center, cfg, floor, frame=None, radius=None, wi
     return Sample(t, dx, dy, score, score >= floor)
 
 
+def _prepare(frame, use_features):
+    """walk가 한 시각에 쓰는 (선 맵, 배경 특징점). 프레임이 없으면 (None, None)."""
+    if frame is None:
+        return None, None
+    return to_ridge(frame), describe(frame) if use_features else None
+
+
 def walk(source, times, G, pts, start, cfg, floor, log, start_frame=None):
     """times 순서대로 샘플링한다. 탐색 중심은 마지막 유효 샘플의 이동.
     배경 특징점으로 마지막 유효 샘플 대비 카메라 이동을 잴 수 있으면 그 자리 주변(feature_radius)에서만 흰 선을 맞추고,
     흰 선이 흐려도(야간 조명) 그 이동을 받아들인다. 잴 수 없으면 흰 선만으로 찾는다."""
     center, out = start, []
     ref = describe(start_frame) if cfg.use_features and start_frame is not None else None
-    for t in times:
-        frame = source.frame_at(t)
-        cur = describe(frame) if cfg.use_features else None
+    # 프레임 읽기, 선 맵, 특징점은 시각마다 독립이라 미리 병렬로 계산한다. 아래 루프는 직전 결과에 기대는 탐색만 차례로 한다
+    prepared = map_frames(source, times, lambda src, t: _prepare(src.frame_at(t), cfg.use_features), cfg.workers)
+    for t, (ridge, cur) in zip(times, prepared):
         moved = background_shift(ref, cur, cfg.feature_min_inliers)
-        if moved is not None:
+        if ridge is None:  # 프레임을 못 읽었다
+            s = Sample(t, *center, 0.0)
+        elif moved is not None:
             guess = (center[0] + moved[0], center[1] + moved[1])
-            s = sample_at(source, t, G, pts, guess, cfg, floor, frame=frame, radius=cfg.feature_radius, widen=False)
+            s = sample_at(source, t, G, pts, guess, cfg, floor, radius=cfg.feature_radius, widen=False, ridge=ridge)
             if not s.ok:
                 s = Sample(t, *guess, s.score, True, "features")
         else:
-            s = sample_at(source, t, G, pts, center, cfg, floor, frame=frame)
+            s = sample_at(source, t, G, pts, center, cfg, floor, ridge=ridge)
         if s.ok:
             center = (s.dx, s.dy)
             ref = cur if cur is not None else ref
@@ -317,9 +336,9 @@ def locate_boundary(source, G, pts, lo, hi, a, b, eps):
     return (lo + hi) / 2
 
 
-def median_frame(source, times, n):
+def median_frame(source, times, n, workers=1):
     times = [times[i] for i in np.linspace(0, len(times) - 1, min(n, len(times))).astype(int)]
-    frames = [f for f in (source.frame_at(t) for t in times) if f is not None]
+    frames = [f for f in map_frames(source, times, lambda src, t: src.frame_at(t), workers) if f is not None]
     if not frames:
         return None
     return np.median(np.stack(frames), axis=0).astype(np.uint8)
@@ -425,7 +444,7 @@ def track_camera(source, cal, cfg=TrackConfig(), log=lambda *_: None):
 def refit_far(source, times, H_near, G_far, far_pts, far_world, far_img, cfg, far_model="shared", spec=DEFAULT_SPEC,
               half=None):
     """사용자가 승인한 앵커 구간은 H_near를 그대로 두고, 여러 프레임을 합친 영상으로 먼 쪽만 정밀하게 다시 맞춘다."""
-    frame = median_frame(source, times, cfg.median_frames)
+    frame = median_frame(source, times, cfg.median_frames, cfg.workers)
     if frame is None:
         return None
     ridge = to_ridge(frame)
@@ -436,7 +455,7 @@ def refit_far(source, times, H_near, G_far, far_pts, far_world, far_img, cfg, fa
 
 def fit_segment(source, times, Gs_near, Gs_far, near_pts, far_pts, cfg, far_world=None, far_img=None, far_model="shared",
                 spec=DEFAULT_SPEC, half=None):
-    frame = median_frame(source, times, cfg.median_frames)
+    frame = median_frame(source, times, cfg.median_frames, cfg.workers)
     if frame is None:
         H_near, H_far = np.linalg.inv(Gs_near), np.linalg.inv(Gs_far)
         return H_near / H_near[2, 2], H_far / H_far[2, 2], 0.0

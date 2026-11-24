@@ -1529,3 +1529,45 @@ def test_gate_analysis_tunes_only_on_train_matches():
     assert ga.split_matches(["1008", "1103"], splits) == (["1103"], ["1008"])
     with pytest.raises(SystemExit):
         ga.split_matches(["1008"], splits)  # 검증 회차만 있으면 문턱을 고를 수 없다
+
+
+class CloneableFake(FakeSource):
+    """clone을 지원하는 가짜 영상: map_frames가 스레드마다 복사본을 연다."""
+
+    def __init__(self, duration, shift_at, opened=None):
+        super().__init__(duration, shift_at)
+        self.opened = [] if opened is None else opened
+        self.closed = 0
+
+    def clone(self):
+        c = CloneableFake(self.duration, self.shift_at, self.opened)
+        self.opened.append(c)
+        return c
+
+    def close(self):
+        self.closed += 1
+
+
+def test_map_frames_keeps_order_and_closes_clones():
+    """병렬 읽기는 입력 순서대로 결과를 내고, 스레드마다 연 복사본을 모두 닫는다. 원래 source는 쓰지도 닫지도 않는다."""
+    from calib_core import map_frames
+
+    src = CloneableFake(100.0, lambda t: (0, 0))
+    items = list(range(20))
+    got = list(map_frames(src, items, lambda s, i: (i, s is not src), workers=4))
+    assert got == [(i, True) for i in items]
+    assert 1 <= len(src.opened) <= 4 and all(c.closed == 1 for c in src.opened) and src.closed == 0
+    assert list(map_frames(src, items, lambda s, i: (i, s is src), workers=1)) == [(i, True) for i in items]
+    plain = FakeSource(100.0, lambda t: (0, 0))  # clone이 없으면 차례대로
+    assert list(map_frames(plain, [3, 1, 2], lambda s, i: i * 2, workers=4)) == [6, 2, 4]
+
+
+def test_parallel_track_matches_serial():
+    """병렬로 읽어도(workers=4) 차례대로 읽을 때(workers=1)와 결과가 같다."""
+    def shift(t):
+        return (0.0, 0.0) if t < 40 else (6.0, -4.0)
+
+    cfg = TrackConfig(step=5.0, median_frames=3, drift_step=10.0, drift_frames=3)
+    serial = track_camera(CloneableFake(75, shift), anchor(), TrackConfig(**{**cfg.__dict__, "workers": 1}))
+    parallel = track_camera(CloneableFake(75, shift), anchor(), TrackConfig(**{**cfg.__dict__, "workers": 4}))
+    assert json.dumps(serial["segments"], sort_keys=True) == json.dumps(parallel["segments"], sort_keys=True)
